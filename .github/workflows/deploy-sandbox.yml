@@ -1,0 +1,277 @@
+# Deploy the sandbox branch: run the CI gate, build the Docker image, push it to
+# GitHub Container Registry and restart the container on the sandbox server.
+#
+# Repository secrets (Settings > Secrets and variables > Actions):
+#   DEPLOY_PASSWORD   password of the `deploy` user on the server (required)
+#   SSH_KNOWN_HOSTS   output of `ssh-keyscan 208.110.83.26` (recommended; pins the server key)
+# App settings: each .env.sandbox line is its own secret (credentials) or variable
+# (everything else). The "Write .env.sandbox" step lists which is which.
+# Load them all from a local .env.sandbox with: bash deploy/set-github-env.sh
+# Optional repository variables override the defaults below:
+#   DEPLOY_HOST, DEPLOY_PORT, DEPLOY_USER, DEPLOY_PATH (relative to the user's home),
+#   PUBLIC_HEALTH_URL
+name: Deploy sandbox
+
+on:
+  push:
+    branches: [sandbox]
+    paths-ignore:
+      - '**/*.md'
+  workflow_dispatch:
+
+# Never run two deployments at once; a newer push waits for the running one.
+concurrency:
+  group: deploy-sandbox
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: CI
+    if: github.ref == 'refs/heads/sandbox'
+    uses: ./.github/workflows/ci.yml
+
+  image:
+    name: Build and push image
+    needs: verify
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Image name
+        id: name
+        run: |
+          repo="ghcr.io/${GITHUB_REPOSITORY,,}"   # registry names must be lowercase
+          echo "repo=$repo" >> "$GITHUB_OUTPUT"
+          echo "image=$repo:${GITHUB_SHA::7}" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          push: true
+          tags: |
+            ${{ steps.name.outputs.image }}
+            ${{ steps.name.outputs.repo }}:sandbox
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy:
+    name: Deploy to sandbox server
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    environment:
+      name: sandbox
+      url: ${{ vars.PUBLIC_HEALTH_URL || 'https://dev-scorecard.onethunder.iblgrp.com/api/health' }}
+    env:
+      DEPLOY_HOST: ${{ vars.DEPLOY_HOST || '208.110.83.26' }}
+      DEPLOY_PORT: ${{ vars.DEPLOY_PORT || '22' }}
+      DEPLOY_USER: ${{ vars.DEPLOY_USER || 'deploy' }}
+      # Relative to the deploy user's home.
+      DEPLOY_PATH: ${{ vars.DEPLOY_PATH || 'iblops-scorecard/be' }}
+      PUBLIC_HEALTH_URL: ${{ vars.PUBLIC_HEALTH_URL || 'https://dev-scorecard.onethunder.iblgrp.com/api/health' }}
+      CONTAINER: searle-scorecard-be
+      PROJECT: scorecard-be
+      APP_PORT: '3005'
+      IMAGE: ${{ needs.image.outputs.image }}
+      # Server login password, read by sshpass (-e). GitHub masks it in logs.
+      SSHPASS: ${{ secrets.DEPLOY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: deploy
+
+      - name: Configure SSH (password login)
+        env:
+          SSH_KNOWN_HOSTS: ${{ secrets.SSH_KNOWN_HOSTS }}
+        run: |
+          if [ -z "$SSHPASS" ]; then
+            echo "::error::Secret DEPLOY_PASSWORD must be set (see the header of this workflow)."
+            exit 1
+          fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq sshpass
+          install -m 700 -d ~/.ssh
+          if [ -n "$SSH_KNOWN_HOSTS" ]; then
+            printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          else
+            echo "::warning::SSH_KNOWN_HOSTS is not set; trusting the server key seen on this run."
+            ssh-keyscan -p "$DEPLOY_PORT" "$DEPLOY_HOST" > ~/.ssh/known_hosts 2>/dev/null
+          fi
+          cat > ~/.ssh/config <<EOF
+          Host deploy-target
+            HostName $DEPLOY_HOST
+            Port $DEPLOY_PORT
+            User $DEPLOY_USER
+            PreferredAuthentications password,keyboard-interactive
+            PubkeyAuthentication no
+            StrictHostKeyChecking yes
+          EOF
+          sshpass -e ssh deploy-target "docker version --format 'Connected; Docker {{.Server.Version}}'"
+
+      - name: Write .env.sandbox on the server
+        # One GitHub secret or variable per app setting (see the header). Credentials are
+        # secrets; the rest are variables. Settings that are not set are left out, so the
+        # app falls back to its defaults.
+        env:
+          ENV_KEYS: >-
+            NODE_ENV PORT API_PREFIX
+            DB_HOST DB_PORT DB_NAME DB_USER DB_PASSWORD DB_DIALECT
+            DB_POOL_MAX DB_POOL_MIN DB_POOL_ACQUIRE DB_POOL_IDLE DB_QUERY_CONCURRENCY
+            DB_SLOW_QUERY_MS DB_STATEMENT_TIMEOUT_MS DB_IDLE_TRANSACTION_TIMEOUT_MS
+            DB2_HOST DB2_PORT DB2_NAME DB2_USER DB2_PASSWORD DB2_SCHEMA
+            JWT_ACCESS_SECRET JWT_REFRESH_SECRET JWT_ACCESS_EXPIRY JWT_REFRESH_EXPIRY
+            CORS_ORIGIN CORS_CREDENTIALS RATE_LIMIT_WINDOW_MS RATE_LIMIT_MAX_REQUESTS LOG_LEVEL
+            GCP_PROJECT_ID BIGQUERY_LOCATION GCP_SERVICE_ACCOUNT_BASE64
+            BQ_DATASET BQ_MAX_BYTES_BILLED BQ_QUERY_CACHE CACHE_TTL_SECONDS TIMEZONE
+          # The server refuses to start without BigQuery credentials (lib/env.js), and
+          # every /api request fails without the JWT secret (middleware/auth.js).
+          REQUIRED_KEYS: JWT_ACCESS_SECRET GCP_SERVICE_ACCOUNT_BASE64
+          # Secrets
+          DB_HOST: ${{ secrets.DB_HOST }}
+          DB_USER: ${{ secrets.DB_USER }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+          DB2_HOST: ${{ secrets.DB2_HOST }}
+          DB2_USER: ${{ secrets.DB2_USER }}
+          DB2_PASSWORD: ${{ secrets.DB2_PASSWORD }}
+          JWT_ACCESS_SECRET: ${{ secrets.JWT_ACCESS_SECRET }}
+          JWT_REFRESH_SECRET: ${{ secrets.JWT_REFRESH_SECRET }}
+          GCP_SERVICE_ACCOUNT_BASE64: ${{ secrets.GCP_SERVICE_ACCOUNT_BASE64 }}
+          # Variables
+          NODE_ENV: ${{ vars.NODE_ENV }}
+          PORT: ${{ vars.PORT }}
+          API_PREFIX: ${{ vars.API_PREFIX }}
+          DB_PORT: ${{ vars.DB_PORT }}
+          DB_NAME: ${{ vars.DB_NAME }}
+          DB_DIALECT: ${{ vars.DB_DIALECT }}
+          DB_POOL_MAX: ${{ vars.DB_POOL_MAX }}
+          DB_POOL_MIN: ${{ vars.DB_POOL_MIN }}
+          DB_POOL_ACQUIRE: ${{ vars.DB_POOL_ACQUIRE }}
+          DB_POOL_IDLE: ${{ vars.DB_POOL_IDLE }}
+          DB_QUERY_CONCURRENCY: ${{ vars.DB_QUERY_CONCURRENCY }}
+          DB_SLOW_QUERY_MS: ${{ vars.DB_SLOW_QUERY_MS }}
+          DB_STATEMENT_TIMEOUT_MS: ${{ vars.DB_STATEMENT_TIMEOUT_MS }}
+          DB_IDLE_TRANSACTION_TIMEOUT_MS: ${{ vars.DB_IDLE_TRANSACTION_TIMEOUT_MS }}
+          DB2_PORT: ${{ vars.DB2_PORT }}
+          DB2_NAME: ${{ vars.DB2_NAME }}
+          DB2_SCHEMA: ${{ vars.DB2_SCHEMA }}
+          JWT_ACCESS_EXPIRY: ${{ vars.JWT_ACCESS_EXPIRY }}
+          JWT_REFRESH_EXPIRY: ${{ vars.JWT_REFRESH_EXPIRY }}
+          CORS_ORIGIN: ${{ vars.CORS_ORIGIN }}
+          CORS_CREDENTIALS: ${{ vars.CORS_CREDENTIALS }}
+          RATE_LIMIT_WINDOW_MS: ${{ vars.RATE_LIMIT_WINDOW_MS }}
+          RATE_LIMIT_MAX_REQUESTS: ${{ vars.RATE_LIMIT_MAX_REQUESTS }}
+          LOG_LEVEL: ${{ vars.LOG_LEVEL }}
+          GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID }}
+          BIGQUERY_LOCATION: ${{ vars.BIGQUERY_LOCATION }}
+          BQ_DATASET: ${{ vars.BQ_DATASET }}
+          BQ_MAX_BYTES_BILLED: ${{ vars.BQ_MAX_BYTES_BILLED }}
+          BQ_QUERY_CACHE: ${{ vars.BQ_QUERY_CACHE }}
+          CACHE_TTL_SECONDS: ${{ vars.CACHE_TTL_SECONDS }}
+          TIMEZONE: ${{ vars.TIMEZONE }}
+        run: |
+          missing=""
+          for key in $REQUIRED_KEYS; do
+            [ -n "${!key}" ] || missing="$missing $key"
+          done
+          if [ -n "$missing" ]; then
+            echo "::error::Missing GitHub secrets/variables:$missing"
+            exit 1
+          fi
+          {
+            echo "# Written by the Deploy sandbox workflow from GitHub secrets and variables. Do not edit here."
+            for key in $ENV_KEYS; do
+              if [ -n "${!key}" ]; then printf '%s=%s\n' "$key" "${!key}"; fi
+            done
+          } > env.out
+          echo "Writing: $(cut -d= -f1 env.out | grep -v '^#' | tr '\n' ' ')"
+          sshpass -e ssh deploy-target "mkdir -p '$DEPLOY_PATH/logs'"
+          # Owner-only permissions on the server; values are never echoed.
+          sshpass -e ssh deploy-target "umask 077 && cat > '$DEPLOY_PATH/.env.sandbox'" < env.out
+          rm -f env.out
+
+      - name: Copy compose file
+        run: |
+          sshpass -e scp deploy/docker-compose.sandbox.yml "deploy-target:$DEPLOY_PATH/docker-compose.deploy.yml"
+          printf 'IMAGE=%s\n' "$IMAGE" | sshpass -e ssh deploy-target "cat > '$DEPLOY_PATH/deploy.env'"
+
+      - name: Pull and start container
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # The workflow token is valid only while this job runs; the server logs out again after pulling.
+          printf '%s' "$GHCR_TOKEN" | sshpass -e ssh deploy-target "docker login ghcr.io -u '${{ github.actor }}' --password-stdin"
+          sshpass -e ssh deploy-target bash -s -- "$DEPLOY_PATH" "$CONTAINER" "$APP_PORT" "$PROJECT" <<'EOF'
+          set -euo pipefail
+          cd "$1"
+          trap 'docker logout ghcr.io >/dev/null' EXIT
+          compose() { docker compose -f docker-compose.deploy.yml --env-file deploy.env "$@"; }
+          compose pull
+          image="$(grep '^IMAGE=' deploy.env | cut -d= -f2-)"
+
+          # One-time migration: an earlier deployment may have kept logs inside the
+          # container. Copy them out before it is replaced, only into an empty folder.
+          # awk reads all input (head would close the pipe early: SIGPIPE under pipefail).
+          old="$( { docker ps -aq --filter "name=^/$2\$"; docker ps -q --filter "publish=$3"; } | awk 'NR==1')"
+          if [ -n "$old" ] && [ -z "$(ls -A logs)" ]; then
+            echo "Copying /app/logs out of the running container"
+            docker cp "$old:/app/logs/." logs/ 2>/dev/null || echo "Old container has no /app/logs; nothing to copy"
+          fi
+          # The app runs as uid 1001 and must be able to write the logs folder.
+          docker run --rm --user root --entrypoint chown -v "$PWD/logs:/app/logs" "$image" -R 1001:1001 /app/logs
+
+          # The hand-run deployment may have started the container under another compose
+          # project, or another container may hold the port. Remove those so this one can start.
+          project="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$2" 2>/dev/null || true)"
+          if [ -n "$project" ] && [ "$project" != "$4" ]; then
+            echo "Removing $2 from compose project '$project'"
+            docker rm -f "$2"
+          fi
+          for id in $(docker ps -q --filter "publish=$3"); do
+            name="$(docker inspect -f '{{.Name}}' "$id")"
+            if [ "$name" != "/$2" ]; then
+              echo "Removing $name, which holds port $3"
+              docker rm -f "$id"
+            fi
+          done
+          compose up -d --remove-orphans
+          # Clean-up only: never fail the deploy over it.
+          docker image prune -f >/dev/null 2>&1 || true
+          EOF
+
+      - name: Wait until healthy
+        run: |
+          # The image's HEALTHCHECK calls /health, which queries BigQuery: healthy means
+          # the credentials work too.
+          sshpass -e ssh deploy-target bash -s -- "$CONTAINER" <<'EOF'
+          for i in $(seq 1 30); do
+            status="$(docker inspect -f '{{.State.Health.Status}}' "$1" 2>/dev/null || echo missing)"
+            echo "Container health: $status"
+            [ "$status" = healthy ] && exit 0
+            sleep 3
+          done
+          docker logs --tail 80 "$1" || true
+          exit 1
+          EOF
+
+      - name: Check public address
+        run: curl -fsS --retry 5 --retry-delay 3 --retry-all-errors -m 20 "$PUBLIC_HEALTH_URL" -o /dev/null -w "$PUBLIC_HEALTH_URL -> %{http_code}\n"
