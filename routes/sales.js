@@ -7,8 +7,8 @@
 //   /forecast-accuracy-category-yearly   routes.forcast.accuracy.category.yearly.js
 //   /ibl-vs-tscl                         routes.ibl.vs.tscl.js
 //
-// Behaviour is copied as it is today, including the known gaps (GAP-004:
-// budget accuracy stops the day before endDate; GAP-007: no date validation and
+// Behaviour is copied as it is today, including the known gaps (GAP-004 —
+// budget accuracy stopping the day before endDate — is fixed; GAP-007: no date validation and
 // the March 2026 default on /forecast-accuracy-monthly). PostgreSQL's
 // `x = x` predicates, which drop NULLs, are written as `x IS NOT NULL`.
 import { run } from "../lib/bq.js";
@@ -116,7 +116,10 @@ get(faYearly, "/", "forecast-accuracy-yearly", async (q, label) => {
   const sql = `
     WITH date_range AS (
       SELECT ${START} AS cur_start,
-             DATE_SUB(${END}, INTERVAL 1 DAY) AS cur_end,      -- GAP-004: the last day is left out
+             -- The end date is included (GAP-004 fixed, 2 Dec 2026). 1.0 sent
+             -- today and left it out; 2.0 sends a month's real last day, and
+             -- leaving that out dropped it (Nov 2026: 274M, 91.2% shown as 82%).
+             ${END} AS cur_end,
              DATE_TRUNC(${START}, MONTH) AS start_month,
              ${END_MONTH} AS end_month,
              LEAST(${END}, CURRENT_DATE(@tz)) AS elapsed_end
@@ -157,7 +160,7 @@ get(faYearly, "/", "forecast-accuracy-yearly", async (q, label) => {
                ROW_NUMBER() OVER (PARTITION BY b.item_code ORDER BY b.first_date DESC) AS rn
         FROM ${T("tscl_efp")} b
         CROSS JOIN date_range d
-        WHERE DATE(b.first_date) < d.cur_end
+        WHERE DATE(b.first_date) <= d.cur_end
           ${inList(f.classification, "b.classification", "classification")}
           ${inList(f.sku, "b.item_code", "sku")}
           ${inList(f.branch, "b.branch_id", "branch")}
