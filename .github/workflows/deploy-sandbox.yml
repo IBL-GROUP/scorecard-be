@@ -225,7 +225,14 @@ jobs:
           cd "$1"
           trap 'docker logout ghcr.io >/dev/null' EXIT
           compose() { docker compose -f docker-compose.deploy.yml --env-file deploy.env "$@"; }
-          compose pull
+          # Another deploy on this server (e.g. the frontend's image prune) can drop a pull's
+          # containerd lease mid-way ("lease does not exist"); retry instead of failing.
+          for attempt in 1 2 3 4; do
+            compose pull && break
+            [ "$attempt" = 4 ] && exit 1
+            echo "Pull failed (attempt $attempt); retrying in 10s"
+            sleep 10
+          done
           image="$(grep '^IMAGE=' deploy.env | cut -d= -f2-)"
 
           # One-time migration: an earlier deployment may have kept logs inside the
