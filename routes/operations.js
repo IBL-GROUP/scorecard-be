@@ -84,9 +84,22 @@ const QTY_COLS = [
 // 1.0's total_qty leaves stockintransit out; kept as it is.
 const TOTAL_QTY = ["unrestricted", "qualityinspection", "returns", "stocktransferstoragelocation", "stocktransferplant", "blocked", "restricted", "tiedempties"];
 
+/**
+ * Each product type is loaded on its own day (e.g. the RAW types for 16 Dec while the PKG types
+ * are still at 15 Dec), and there are four companies' pairs: TRAW/TPKG, HRAW/HPKG, NRAW/NPKG,
+ * VRAW/VPKG. So each product type at each plant comes from its own latest load in the period;
+ * one MAX(executiondate) for the whole table would drop whatever was not loaded that day.
+ */
 get(rpm, "/", "rpm", async (q, label) => {
   const T_RPM = T("sap_tpkg_traw_data");
   const sql = `
+    WITH latest AS (
+      SELECT x.producttype, x.plant, MAX(x.executiondate) AS executiondate
+      FROM ${T_RPM} x
+      WHERE x.executiondate BETWEEN TIMESTAMP(@startDate) AND TIMESTAMP(@endDate)
+        AND ${ALL_PARTITIONS("x.recorddate")}
+      GROUP BY x.producttype, x.plant
+    )
     SELECT
       sttd.materialname, sttd.producttype,
       -- INT64 / FLOAT64 in BigQuery; the contract (and 1.0) returns them as text.
@@ -99,12 +112,9 @@ get(rpm, "/", "rpm", async (q, label) => {
       ${QTY_COLS.map(([c, a]) => `SUM(sttd.\`${c}\`) AS ${a}`).join(",\n      ")},
       SUM(${TOTAL_QTY.map((c) => `sttd.\`${c}\``).join(" + ")}) AS total_qty
     FROM ${T_RPM} sttd
+    JOIN latest l
+      ON l.producttype = sttd.producttype AND l.plant = sttd.plant AND l.executiondate = sttd.executiondate
     WHERE ${ALL_PARTITIONS("sttd.recorddate")}
-      AND sttd.executiondate = (
-        SELECT MAX(x.executiondate) FROM ${T_RPM} x
-        WHERE x.executiondate BETWEEN TIMESTAMP(@startDate) AND TIMESTAMP(@endDate)
-          AND ${ALL_PARTITIONS("x.recorddate")}
-      )
     GROUP BY sttd.materialname, sttd.producttype, sttd.plant, sttd.storagelocation, 5, sttd.plantname`;
   return run(sql, { startDate: str(q.startDate), endDate: str(q.endDate) }, label);
 });
